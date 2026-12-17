@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -19,6 +19,7 @@ import torch.distributed.debug as debug_module
 from torch.distributed.debug import start_debug_server, stop_debug_server
 from torch.distributed.debug._frontend import (
     DebugHandler,
+    fetch_all,
     fetch_thread_pool,
     format_fetch_summary,
     NavLink,
@@ -29,6 +30,8 @@ from torch.distributed.debug._frontend import (
 from torch.testing._internal.common_distributed import requires_nccl
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TestCase,
 )
@@ -160,6 +163,199 @@ class TestDebug(TestCase):
         self.assertIsNotNone(debug_module._WORKER_SERVER)
 
         stop_debug_server()
+
+
+class TestDebugAdvertiseHost(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "host,expected",
+        [
+            ("fd00::1", "[fd00::1]"),
+            ("[fd00::1]", "[fd00::1]"),
+            ("10.0.0.5", "10.0.0.5"),
+            ("worker-0.svc", "worker-0.svc"),
+        ],
+    )
+    def test_format_host_for_url(self, host: str, expected: str) -> None:
+        self.assertEqual(debug_module._format_host_for_url(host), expected)
+
+    @parametrize(
+        "bad_host",
+        [
+            "   ",
+            "worker-0.svc:8080",
+            "[10.0.0.5]",
+            "[10.0.0.5",
+            "worker[0]",
+            "fe80::1%eth0",
+            "[fe80::1%25eth0]",
+            "worker-0/path",
+            "user@worker-0",
+            "worker 0",
+        ],
+    )
+    def test_format_host_for_url_rejects_invalid(self, bad_host: str) -> None:
+        with self.assertRaisesRegex(ValueError, "advertise host|Advertise host"):
+            debug_module._format_host_for_url(bad_host)
+
+    def test_start_debug_server_validates_and_formats_advertise_host(self) -> None:
+        fake_store = MagicMock()
+        fake_worker = MagicMock(port=12345)
+        with (
+            patch.object(debug_module, "_WORKER_SERVER", None),
+            patch.object(debug_module, "_DEBUG_SERVER_PROC", None),
+            patch("torch.distributed.debug.tcpstore_client", return_value=fake_store),
+            patch("torch.distributed.debug.get_rank", return_value=1),
+            patch(
+                "torch.distributed.debug._WorkerServer", return_value=fake_worker
+            ) as worker_cls,
+        ):
+            with patch.dict(
+                os.environ,
+                {"TORCH_DEBUG_SERVER_ADVERTISE_HOST": "worker-0:8080"},
+                clear=False,
+            ):
+                with self.assertRaisesRegex(ValueError, "Advertise host"):
+                    debug_module.start_debug_server()
+            self.assertIsNone(debug_module._WORKER_SERVER)
+            worker_cls.assert_not_called()
+
+            with patch.dict(
+                os.environ,
+                {"TORCH_DEBUG_SERVER_ADVERTISE_HOST": " 2001:db8::2 "},
+                clear=False,
+            ):
+                debug_module.start_debug_server()
+            worker_cls.assert_called_once()
+            fake_store.set.assert_called_once_with(
+                "rank1", "http://[2001:db8::2]:12345"
+            )
+
+    @parametrize(
+        "master_addr,addrinfo_ip,family,local_ip,expected",
+        [
+            (
+                "10.128.2.1",
+                "10.128.2.1",
+                socket.AF_INET,
+                "10.128.2.139",
+                "10.128.2.139",
+            ),
+            ("[fd00::1]", "fd00::1", socket.AF_INET6, "fd00::2", "fd00::2"),
+            ("127.0.0.1", "127.0.0.1", socket.AF_INET, "127.0.0.1", "127.0.0.1"),
+            (
+                "::ffff:127.0.0.1",
+                "::ffff:127.0.0.1",
+                socket.AF_INET6,
+                "::ffff:127.0.0.1",
+                "::ffff:127.0.0.1",
+            ),
+        ],
+    )
+    def test_resolve_advertise_host_prefers_master_route(
+        self,
+        master_addr: str,
+        addrinfo_ip: str,
+        family: socket.AddressFamily,
+        local_ip: str,
+        expected: str,
+    ) -> None:
+        sockaddr = (
+            (addrinfo_ip, 1, 0, 0) if family == socket.AF_INET6 else (addrinfo_ip, 1)
+        )
+        fake_sock = MagicMock()
+        fake_sock.__enter__.return_value = fake_sock
+        fake_sock.getsockname.return_value = (local_ip, 0)
+        with (
+            patch.dict(
+                os.environ,
+                {"TORCH_DEBUG_SERVER_ADVERTISE_HOST": "", "MASTER_ADDR": master_addr},
+                clear=False,
+            ),
+            patch("socket.gethostname", return_value="pod-0"),
+            patch(
+                "socket.getaddrinfo",
+                return_value=[(family, socket.SOCK_DGRAM, 0, "", sockaddr)],
+            ) as mock_getaddrinfo,
+            patch("socket.socket", return_value=fake_sock),
+        ):
+            self.assertEqual(debug_module._resolve_advertise_host(), expected)
+            mock_getaddrinfo.assert_called_once_with(
+                addrinfo_ip, 1, type=socket.SOCK_DGRAM
+            )
+            fake_sock.connect.assert_called_once_with(sockaddr)
+
+    def test_resolve_advertise_host_falls_back_to_hostname_on_error(self) -> None:
+        with (
+            patch.dict(
+                os.environ,
+                {"TORCH_DEBUG_SERVER_ADVERTISE_HOST": "", "MASTER_ADDR": "bad.host"},
+                clear=False,
+            ),
+            patch("socket.gethostname", return_value="pod-0"),
+            patch("socket.getaddrinfo", side_effect=socket.gaierror("nxdomain")),
+        ):
+            self.assertEqual(debug_module._resolve_advertise_host(), "pod-0")
+
+    def test_fetch_all_logs_dns_hint_once_and_non_dns_at_debug(self) -> None:
+        class _FakeStore:
+            def multi_get(self, keys: list[str]) -> list[bytes]:
+                return [b"http://pod-0:1", b"http://pod-1:1"]
+
+        with (
+            patch("torch.distributed.debug._frontend._WARNED_DNS", False),
+            patch(
+                "torch.distributed.debug._frontend.tcpstore_client",
+                return_value=_FakeStore(),
+            ),
+            patch("torch.distributed.debug._frontend.get_world_size", return_value=2),
+            patch(
+                "torch.distributed.debug._frontend.fetch_aiohttp",
+                return_value=[
+                    Response(200, "ok"),
+                    Response(
+                        503, "ClientConnectorDNSError: Cannot connect to host pod-1:1"
+                    ),
+                ],
+            ),
+        ):
+            with self.assertLogs(
+                "torch.distributed.debug._frontend", level="WARNING"
+            ) as cm:
+                _, resps = fetch_all("stacks", timeout=1.0)
+            self.assertEqual(len(resps), 2)
+            joined = "\n".join(cm.output)
+            self.assertIn("PARTIAL DATA: 1/2 workers responded", joined)
+            self.assertIn("TORCH_DEBUG_SERVER_ADVERTISE_HOST", joined)
+
+            # Subsequent DNS failures (even on other endpoints) are deduplicated.
+            with self.assertNoLogs(
+                "torch.distributed.debug._frontend", level="WARNING"
+            ):
+                fetch_all("fr_trace_json", timeout=1.0)
+
+        with (
+            patch("torch.distributed.debug._frontend._WARNED_DNS", False),
+            patch(
+                "torch.distributed.debug._frontend.tcpstore_client",
+                return_value=_FakeStore(),
+            ),
+            patch("torch.distributed.debug._frontend.get_world_size", return_value=2),
+            patch(
+                "torch.distributed.debug._frontend.fetch_aiohttp",
+                return_value=[
+                    Response(200, "ok"),
+                    Response(500, "internal gaierror traceback"),
+                ],
+            ),
+            self.assertNoLogs("torch.distributed.debug._frontend", level="WARNING"),
+            self.assertLogs(
+                "torch.distributed.debug._frontend", level="DEBUG"
+            ) as cm_dbg,
+        ):
+            fetch_all("stacks", timeout=1.0)
+        self.assertIn("PARTIAL DATA: 1/2 workers responded", "\n".join(cm_dbg.output))
 
 
 class _StubHandler(DebugHandler):
@@ -752,6 +948,8 @@ class TestDebugNcclTrace(TestCase):
         self.assertIn("Memberships", fetch("/fr_trace_nccl"))
         self.assertIn("pg_status", fetch("/fr_trace_nccl_json"))
 
+
+instantiate_parametrized_tests(TestDebugAdvertiseHost)
 
 if __name__ == "__main__":
     run_tests()

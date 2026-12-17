@@ -124,9 +124,21 @@ def fetch_aiohttp(urls: list[str], timeout: float) -> list[Response]:
     return asyncio.run(gather(urls))
 
 
+_DNS_ERROR_MARKERS = (
+    "ClientConnectorDNSError",
+    "NameResolutionError",
+    "gaierror",
+    "Temporary failure in name resolution",
+    "Name or service not known",
+)
+_WARNED_DNS = False
+_WARNED_DNS_LOCK = threading.Lock()
+
+
 def fetch_all(
     endpoint: str, args: str = "", *, timeout: float
 ) -> tuple[list[str], list[Response]]:
+    global _WARNED_DNS
     store = tcpstore_client()
     keys = [f"rank{r}" for r in range(get_world_size())]
     addrs = store.multi_get(keys)
@@ -136,6 +148,30 @@ def fetch_all(
         resps = fetch_aiohttp(addrs, timeout=timeout)
     except ImportError:
         resps = fetch_thread_pool(addrs, timeout=timeout)
+
+    has_dns_error = any(
+        marker in r.text
+        for r in resps
+        if r.status_code == 503
+        for marker in _DNS_ERROR_MARKERS
+    )
+    first_warning = False
+    if has_dns_error:
+        with _WARNED_DNS_LOCK:
+            if not _WARNED_DNS:
+                _WARNED_DNS = True
+                first_warning = True
+    if first_warning or logger.isEnabledFor(logging.DEBUG):
+        summary = format_fetch_summary(addrs, resps)
+        if summary is not None:
+            if first_warning:
+                logger.warning(
+                    "Debug server fetch /handler/%s: %s (hint: set TORCH_DEBUG_SERVER_ADVERTISE_HOST if worker hostnames do not resolve across nodes)",
+                    endpoint,
+                    summary,
+                )
+            else:
+                logger.debug("Debug server fetch /handler/%s: %s", endpoint, summary)
 
     return addrs, resps
 

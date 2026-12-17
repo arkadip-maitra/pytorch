@@ -1,5 +1,8 @@
+import ipaddress
 import logging
 import multiprocessing
+import os
+import re
 import socket
 from typing import Literal, TYPE_CHECKING
 
@@ -22,6 +25,94 @@ logger: logging.Logger = logging.getLogger(__name__)
 
 _WORKER_SERVER: _WorkerServer | None = None
 _DEBUG_SERVER_PROC: multiprocessing.Process | None = None
+
+
+_VALID_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _format_host_for_url(host: str) -> str:
+    host = host.strip()
+    if not host:
+        raise ValueError("Advertise host cannot be empty")
+    bracketed = host.startswith("[") and host.endswith("]")
+    inner = host[1:-1] if bracketed else host
+    if "%" in inner:
+        raise ValueError(f"IPv6 zone IDs are not supported in advertise host: {host!r}")
+    try:
+        addr = ipaddress.ip_address(inner)
+    except ValueError:
+        addr = None
+    if isinstance(addr, ipaddress.IPv6Address):
+        return f"[{addr}]"
+    if bracketed or not _VALID_HOSTNAME_RE.match(host):
+        raise ValueError(
+            f"Advertise host must be a valid hostname or IP without a port: {host!r}"
+        )
+    return host
+
+
+def _parse_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if "%" in ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _probe_master_route(master_addr: str) -> str | None:
+    target = master_addr.strip()
+    if target.startswith("[") and target.endswith("]"):
+        target = target[1:-1]
+    if not target:
+        return None
+    try:
+        infos = socket.getaddrinfo(target, 1, type=socket.SOCK_DGRAM)
+    except OSError:
+        return None
+    for family, socktype, proto, _, sockaddr in infos:
+        peer_host = sockaddr[0]
+        if not isinstance(peer_host, str):
+            continue
+        peer_addr = _parse_ip(peer_host)
+        try:
+            with socket.socket(family, socktype, proto) as sock:
+                sock.connect(sockaddr)
+                local_ip = sock.getsockname()[0]
+        except OSError:
+            continue
+        if not isinstance(local_ip, str):
+            continue
+        local_addr = _parse_ip(local_ip)
+        if local_addr is None or (
+            local_addr.is_link_local
+            or local_addr.is_unspecified
+            or local_addr.is_multicast
+        ):
+            continue
+        if not local_addr.is_loopback or (
+            peer_addr is not None and peer_addr.is_loopback
+        ):
+            return local_ip
+    return None
+
+
+def _resolve_advertise_host() -> str:
+    """Resolve a host/IP reachable by rank 0 in multi-node or Kubernetes pods."""
+    override = os.environ.get("TORCH_DEBUG_SERVER_ADVERTISE_HOST", "").strip()
+    if override:
+        return override
+
+    master_addr = os.environ.get("MASTER_ADDR", "").strip()
+    if master_addr:
+        routed_ip = _probe_master_route(master_addr)
+        if routed_ip:
+            return routed_ip
+
+    return socket.gethostname()
 
 
 def start_debug_server(
@@ -75,6 +166,12 @@ def start_debug_server(
         fetch_timeout (float): Timeout in seconds for fetching data from individual
             workers. Defaults to 60. Workers that don't respond within this time
             will be reported as unavailable.
+
+    Environment variables:
+        TORCH_DEBUG_SERVER_ADVERTISE_HOST: Optional hostname or IP address for
+            each worker to advertise in TCPStore instead of probing the local
+            interface toward ``MASTER_ADDR`` or falling back to
+            ``socket.gethostname()``.
     """
     global _WORKER_SERVER, _DEBUG_SERVER_PROC
 
@@ -87,10 +184,10 @@ def start_debug_server(
 
     store = tcpstore_client()
 
-    _WORKER_SERVER = _WorkerServer("::", worker_port)
-
     RANK = get_rank()
-    store.set(f"rank{RANK}", f"http://{socket.gethostname()}:{_WORKER_SERVER.port}")
+    advertise_host = _format_host_for_url(_resolve_advertise_host())
+    _WORKER_SERVER = _WorkerServer("::", worker_port)
+    store.set(f"rank{RANK}", f"http://{advertise_host}:{_WORKER_SERVER.port}")
 
     if RANK == 0:
         from torch.distributed.debug._debug_handlers import default_handlers
